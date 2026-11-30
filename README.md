@@ -100,8 +100,3 @@ MIT — feel free to use, modify, and redistribute.
 3. **Scripts** (`diagnose.ps1`, `safe_cleanup.ps1`) are the standalone PowerShell versions of the same logic — useful for running outside the app or verifying behavior.
 4. **Built binaries** (`cdrive_cleaner.exe`, `cdrive_cleaner_tray.exe`) are the compiled executables (Device‑Guard‑blocked on this machine, but compiled cleanly with `rustc`). |
 
-## Related (condensed)
-
-- Original cleanup playbook: `c-drive-cleanup-playbook.md`
-- PowerShell diagnostics script: `diagnose.ps1`
-- Safe‑cleanup script: `safe_cleanup.ps1`
