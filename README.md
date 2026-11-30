@@ -77,7 +77,30 @@ The app prints each PowerShell command to the console before executing it, so yo
 
 MIT — feel free to use, modify, and redistribute.
 
-## Related
+## Related Files
+
+| File | Description |
+|---|---|
+|---|---|
+| `c-drive-cleanup-playbook.md` | User-supplied source of truth for all cleanup commands, rules, and the "never delete" list. This is the original playbook that the app's PowerShell scripts follow (with `$ErrorActionPreference='SilentlyContinue`). |
+| `diagnose.ps1` | PowerShell diagnostics script that scans C: drive and reports free/used space, top-level folders, and `AppData\Local` top 12 folders by size. Can be run independently: `powershell -ExecutionPolicy Bypass -File diagnose.ps1`. |
+| `safe_cleanup.ps1` | PowerShell safe‑cleanup script that runs the core cleanup commands (npm cache, pnpm prune, pip cache purge, `_npx` removal, `.gradle\caches` removal, TEMP removal, `powercfg /hibernate off`, DISM component cleanup, `cleanmgr`). Run independently: `powershell -ExecutionPolicy Bypass -File safe_cleanup.ps1`. Reports before/after free space and per‑cache size reductions. |
+| `README.md` | This file — overview, build instructions, feature matrix, and how the app works. |
+| `Cargo.toml` | Project config (currently only `[package]`, no external crate dependencies). |
+| `src/main.rs` | Console edition source (6‑option menu: Diagnose, Safe Cleanup, Aggressive Cleanup, Windows Reset, Dry-run Mode, Exit). |
+| `src/tray.rs` | Tray‑icon edition source (same features + system‑tray popup menu, zero‑crate Win32 FFI, threaded cleanup so the menu stays responsive). |
+| `tray-icon-Cargo.toml` | Leftover manifest from an earlier failed crate attempt — safe to delete. |
+| `rustup-init.sh` | Rust installation script (included for reference only). |
+| `.gitignore` | Git exclusions: compiled binaries, playbook, generated logs, and icon directory. |
+
+## How All the Pieces Fit Together
+
+1. **Playbook** (`c-drive-cleanup-playbook.md`) defines every command the app may run, with the `SilentlyContinue` pattern so errors are silently ignored.
+2. **Source** (`src/main.rs` or `src/tray.rs`) reads those commands and invokes PowerShell via `std::process::Command`.
+3. **Scripts** (`diagnose.ps1`, `safe_cleanup.ps1`) are the standalone PowerShell versions of the same logic — useful for running outside the app or verifying behavior.
+4. **Built binaries** (`cdrive_cleaner.exe`, `cdrive_cleaner_tray.exe`) are the compiled executables (Device‑Guard‑blocked on this machine, but compiled cleanly with `rustc`). |
+
+## Related (condensed)
 
 - Original cleanup playbook: `c-drive-cleanup-playbook.md`
 - PowerShell diagnostics script: `diagnose.ps1`
