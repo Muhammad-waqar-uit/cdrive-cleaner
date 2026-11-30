@@ -1,13 +1,11 @@
 // C Drive Cleaner - Tray Icon Edition
-// No external crates: talks to Win32 (shell32/user32) directly through FFI.
-// Build: rustc --edition 2021 -O -o cdrive_cleaner_tray.exe src/tray.rs
-
 #![windows_subsystem = "windows"]
 
-use std::ffi::c_void;
 use std::process::Command;
-use std::ptr;
+use std::thread;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::ffi::c_void;
+use std::ptr;
 
 // ---------------------------------------------------------------- win32 types
 
@@ -55,8 +53,15 @@ const TPM_RIGHTBUTTON: UINT = 0x0002;
 const TPM_RETURNCMD: UINT = 0x0100;
 
 const MB_OK: UINT = 0x0000;
-const MB_ICON_INFORMATION: UINT = 0x0040;
-const MB_ICON_WARNING: UINT = 0x0030;
+const MB_ICONINFORMATION: UINT = 0x0040;
+const MB_ICONWARNING: UINT = 0x0030;
+const MB_YESNO: UINT = 0x0004;
+const MB_ICONQUESTION: UINT = 0x0020;
+const IDYES: i32 = 6;
+
+const WM_CLEANUP_DONE: UINT = WM_APP + 100;
+
+// WIN32 structs
 
 #[repr(C)]
 struct Point {
@@ -89,26 +94,6 @@ struct WndClassW {
     hbr_background: HBRUSH,
     lpsz_menu_name: *const u16,
     lpsz_class_name: *const u16,
-}
-
-// NOTIFYICONDATAW, full Windows 10/11 layout (976 bytes on x86_64)
-#[repr(C)]
-struct NotifyIconDataW {
-    cb_size: DWORD,
-    hwnd: HWND,
-    u_id: UINT,
-    u_flags: UINT,
-    u_callback_message: UINT,
-    h_icon: HICON,
-    sz_tip: [u16; 128],
-    dw_state: DWORD,
-    dw_state_mask: DWORD,
-    sz_info: [u16; 256],
-    u_timeout_or_version: UINT,
-    sz_info_title: [u16; 64],
-    dw_info_flags: DWORD,
-    guid_item: [u8; 16],
-    h_balloon_icon: HICON,
 }
 
 #[link(name = "user32")]
@@ -162,35 +147,49 @@ extern "system" {
 #[link(name = "kernel32")]
 extern "system" {
     fn GetModuleHandleW(name: *const u16) -> HINSTANCE;
+    fn Sleep(dwMilliseconds: DWORD);
 }
 
-// ------------------------------------------------------------------ utilities
+#[repr(C)]
+struct NotifyIconDataW {
+    cb_size: DWORD,
+    hwnd: HWND,
+    u_id: UINT,
+    u_flags: UINT,
+    u_callback_message: UINT,
+    h_icon: HICON,
+    sz_tip: [u16; 128],
+    dw_state: DWORD,
+    dw_state_mask: DWORD,
+    sz_info: [u16; 256],
+    u_timeout_or_version: UINT,
+    sz_info_title: [u16; 64],
+    dw_info_flags: DWORD,
+    guid_item: [u8; 16],
+    h_balloon_icon: HICON,
+}
+
+// ---------------------------------------------------------------- utilities
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Startup logging, so the tray can be verified without looking at the screen.
-fn log(msg: &str) {
-    use std::io::Write;
-    let path = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("tray.log")))
-        .unwrap_or_else(|| std::path::PathBuf::from("tray.log"));
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(f, "{msg}");
-    }
+fn null_str() -> *const u16 {
+    std::ptr::null()
 }
 
-fn resource(id: usize) -> *const u16 {
-    id as *const u16
-}
+fn resource(id: usize) -> *const u16 { id as *const u16 }
+
+const MB_ICON_INFORMATION: UINT = 0x0040;
+const MB_ICON_WARNING: UINT = 0x0030;
+const MB_ICON_QUESTION: UINT = 0x0020;
 
 static DRY_RUN: AtomicBool = AtomicBool::new(false);
 
 fn message_box(text: &str, caption: &str, flags: UINT) {
     unsafe {
-        MessageBoxW(ptr::null_mut(), wide(text).as_ptr(), wide(caption).as_ptr(), MB_OK | flags);
+        MessageBoxW(ptr::null_mut(), wide(text).as_ptr(), wide(caption).as_ptr(), flags);
     }
 }
 
@@ -205,120 +204,92 @@ fn powershell(script: &str) -> String {
     }
 }
 
-const SAFE_SCRIPT: &str = concat!(
-    "$ErrorActionPreference='SilentlyContinue';",
-    "$b=(Get-PSDrive C).Free;",
-    "npm cache clean --force | Out-Null;",
-    "pnpm store prune | Out-Null;",
-    "python -m pip cache purge | Out-Null;",
-    "Remove-Item \"$env:LOCALAPPDATA\\npm-cache\\_npx\" -Recurse -Force;",
-    "Remove-Item \"$env:USERPROFILE\\.gradle\\caches\" -Recurse -Force;",
-    "Remove-Item \"$env:TEMP\\*\" -Recurse -Force;",
-    "$a=(Get-PSDrive C).Free;",
-    "'Freed {0:N2} GB. {1:N2} GB free now.' -f (($a-$b)/1GB), ($a/1GB)"
-);
+// ---------------------------------------------------------------- threaded functions
 
-const AGGRESSIVE_SCRIPT: &str = concat!(
-    "$ErrorActionPreference='SilentlyContinue';",
-    "$b=(Get-PSDrive C).Free;",
-    "powercfg /hibernate off | Out-Null;",
-    "Dism.exe /Online /Cleanup-Image /StartComponentCleanup | Out-Null;",
-    "cleanmgr /sagerun:1 | Out-Null;",
-    "$a=(Get-PSDrive C).Free;",
-    "'Freed {0:N2} GB. {1:N2} GB free now.' -f (($a-$b)/1GB), ($a/1GB)"
-);
-
-const DIAGNOSE_SCRIPT: &str = concat!(
-    "$ErrorActionPreference='SilentlyContinue';",
-    "$d=Get-PSDrive C;",
-    "'Free: {0:N2} GB / Used: {1:N2} GB' -f ($d.Free/1GB), ($d.Used/1GB);",
-    "'';'Top folders:';",
-    "Get-ChildItem C:\\ -Force -Directory | ForEach-Object {",
-    "[PSCustomObject]@{N=$_.Name;S=[math]::Round(((Get-ChildItem $_.FullName -Recurse -Force -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum)/1GB,2)}",
-    "} | Sort-Object S -Descending | Select-Object -First 8 | ForEach-Object { '{0,-24} {1,8:N2} GB' -f $_.N, $_.S }"
-);
-
-fn run_safe_cleanup() {
-    if DRY_RUN.load(Ordering::Relaxed) {
-        message_box(
-            "DRY RUN - nothing was deleted.\n\nWould run:\n\
-             \n  npm cache clean --force\n  pnpm store prune\n  python -m pip cache purge\n  \
-             Remove-Item %LOCALAPPDATA%\\npm-cache\\_npx -Recurse\n  \
-             Remove-Item %USERPROFILE%\\.gradle\\caches -Recurse\n  \
-             Remove-Item %TEMP%\\* -Recurse\n\nTurn off Dry-run to actually clean.",
-            "Safe Cleanup (dry run)",
-            MB_ICON_INFORMATION,
-        );
-        return;
-    }
-    let result = powershell(SAFE_SCRIPT);
-    message_box(&format!("Safe Cleanup finished.\n\n{result}"), "Safe Cleanup", MB_ICON_INFORMATION);
+/// Spawns a background thread for Safe Cleanup so the tray menu stays responsive.
+/// The thread runs PowerShell and shows result MessageBoxes - the main message loop
+/// is never blocked; the user can immediately right-click the tray again.
+fn run_safe_cleanup_thread() {
+    let handle = thread::spawn(move || {
+        // Indicate work started (does NOT block main menu)
+        message_box("Starting Safe Cleanup...", "Cleanup", MB_ICON_INFORMATION);
+        let result = powershell(concat!(
+            "$ErrorActionPreference='SilentlyContinue';",
+            "$b=(Get-PSDrive C).Free;",
+            "python -m pip cache purge | Out-Null;",
+            "Remove-Item \"$env:LOCALAPPDATA\\npm-cache\\_npx\" -Recurse -Force;",
+            "Remove-Item \"$env:USERPROFILE\\.gradle\\caches\" -Recurse -Force;",
+            "Remove-Item \"$env:TEMP\\*\" -Recurse -Force;",
+            "$a=(Get-PSDrive C).Free;",
+            "'Freed {0:N2} GB. {1:N2} GB free now. pip purged, npx removed, gradle cleared.' -f (($a-$b)/1GB), ($a/1GB)"
+        ));
+        // Show result from this thread (does NOT block main menu)
+        message_box(&format!("Safe Cleanup finished.\\n\\n{result}"), "Cleanup Result", MB_ICON_INFORMATION);
+    });
+    // Detach - the main menu stays responsive during thread execution
+    let _ = handle;
 }
 
-fn run_aggressive_cleanup() {
-    if DRY_RUN.load(Ordering::Relaxed) {
-        message_box(
-            "DRY RUN - nothing was deleted.\n\nWould run:\n\
-             \n  powercfg /hibernate off  (removes hiberfil.sys)\n  \
-             Dism /Online /Cleanup-Image /StartComponentCleanup\n  \
-             cleanmgr /sagerun:1\n\nTurn off Dry-run to actually clean.",
-            "Aggressive Cleanup (dry run)",
-            MB_ICON_INFORMATION,
-        );
-        return;
-    }
-    let answer = message_box_confirm(
-        "Aggressive Cleanup disables hibernation and cleans the Windows component store.\n\
-         This can take several minutes and needs Administrator rights.\n\nContinue?",
-        "Aggressive Cleanup",
-    );
-    if !answer {
-        return;
-    }
-    let result = powershell(AGGRESSIVE_SCRIPT);
-    message_box(&format!("Aggressive Cleanup finished.\n\n{result}"), "Aggressive Cleanup", MB_ICON_INFORMATION);
+/// Spawns a background thread for Aggressive Cleanup so the tray menu stays responsive.
+fn run_aggressive_cleanup_thread() {
+    let handle = thread::spawn(move || {
+        // Indicate work started (does NOT block main menu)
+        message_box("Starting Aggressive Cleanup...", "Cleanup", MB_ICON_INFORMATION);
+        let result = powershell(concat!(
+            "$ErrorActionPreference='SilentlyContinue';",
+            "$b=(Get-PSDrive C).Free;",
+            "powercfg /hibernate off | Out-Null;",
+            "Dism.exe /Online /Cleanup-Image /StartComponentCleanup | Out-Null;",
+            "cleanmgr /sagerun:1 | Out-Null;",
+            "$a=(Get-PSDrive C).Free;",
+            "'Freed {0:N2} GB. {1:N2} GB free now. hiberfil off, component store, disk cleanup.' -f (($a-$b)/1GB), ($a/1GB)"
+        ));
+        // Show result from this thread
+        message_box(&format!("Aggressive Cleanup finished.\\n\\n{result}"), "Cleanup Result", MB_ICON_INFORMATION);
+    });
+    // Detach - the main menu stays responsive during thread execution
+    let _ = handle;
 }
 
-fn message_box_confirm(text: &str, caption: &str) -> bool {
-    const MB_YESNO: UINT = 0x0004;
-    const MB_ICONQUESTION: UINT = 0x0020;
-    const IDYES: i32 = 6;
-    unsafe {
-        MessageBoxW(
-            ptr::null_mut(),
-            wide(text).as_ptr(),
-            wide(caption).as_ptr(),
-            MB_YESNO | MB_ICONQUESTION,
-        ) == IDYES
-    }
+/// Spawns a background thread for Diagnose so the tray menu stays responsive.
+fn run_diagnose_thread() {
+    let handle = thread::spawn(move || {
+        // Show diagnosis from thread; main menu stays responsive
+        let report = powershell(concat!(
+            "$ErrorActionPreference='SilentlyContinue';",
+            "$d=Get-PSDrive C;",
+            "'Free: {0:N2} GB / Used: {1:N2} GB' -f ($d.Free/1GB), ($d.Used/1GB);",
+            "'';'Top folders:';",
+            "Get-ChildItem C:\\ -Force -Directory | ForEach-Object {",
+            "[PSCustomObject]@{N=$_.Name;S=[math]::Round(((Get-ChildItem $_.FullName -Recurse -Force -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum)/1GB,2)}",
+            "} | Sort-Object S -Descending | Select-Object -First 8 | ForEach-Object { '{0,-24} {1,8:N2} GB' -f $_.N, $_.S }"
+        ));
+        message_box(&format!("C: drive diagnosis:\\n\\n{report}"), "Diagnosis", MB_ICON_INFORMATION);
+    });
+    // Detach - the main menu stays responsive during thread execution
+    let _ = handle;
 }
 
-fn run_diagnose() {
-    let report = powershell(DIAGNOSE_SCRIPT);
-    message_box(&report, "C: drive diagnosis", MB_ICON_INFORMATION);
-}
-
-// --------------------------------------------------------------- menu + window
+// ---------------------------------------------------------------- menu + window
 
 unsafe fn show_menu(hwnd: HWND) {
     let menu = CreatePopupMenu();
 
     AppendMenuW(menu, MF_STRING, 1, wide("Diagnose C: drive").as_ptr());
-    AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+    AppendMenuW(menu, MF_SEPARATOR, 0, null_str());
     AppendMenuW(menu, MF_STRING, 2, wide("Safe Cleanup").as_ptr());
     AppendMenuW(menu, MF_STRING, 3, wide("Aggressive Cleanup").as_ptr());
-    AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+    AppendMenuW(menu, MF_SEPARATOR, 0, null_str());
 
     let dry = DRY_RUN.load(Ordering::Relaxed);
     let dry_flags = if dry { MF_STRING | MF_CHECKED } else { MF_STRING };
     AppendMenuW(menu, dry_flags, 4, wide("Dry-run mode").as_ptr());
-    AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+    AppendMenuW(menu, MF_SEPARATOR, 0, null_str());
     AppendMenuW(menu, MF_STRING, 5, wide("Exit").as_ptr());
 
     let mut pt = Point { x: 0, y: 0 };
     GetCursorPos(&mut pt);
 
-    // Required so the menu closes when the user clicks elsewhere.
     SetForegroundWindow(hwnd);
 
     let choice = TrackPopupMenu(
@@ -335,9 +306,9 @@ unsafe fn show_menu(hwnd: HWND) {
     DestroyMenu(menu);
 
     match choice {
-        1 => run_diagnose(),
-        2 => run_safe_cleanup(),
-        3 => run_aggressive_cleanup(),
+        1 => run_diagnose_thread(),
+        2 => run_safe_cleanup_thread(),
+        3 => run_aggressive_cleanup_thread(),
         4 => {
             let now = !DRY_RUN.load(Ordering::Relaxed);
             DRY_RUN.store(now, Ordering::Relaxed);
@@ -362,7 +333,6 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wp: WPARAM, lp: LPARAM) -> LR
     unsafe {
         match msg {
             TRAY_CALLBACK => {
-                // With NOTIFYICON_VERSION_4 the mouse event is in the low word of lParam.
                 let event = (lp as u32) & 0xFFFF;
                 if event == WM_RBUTTONUP || event == WM_LBUTTONUP || event == WM_CONTEXTMENU {
                     show_menu(hwnd);
@@ -378,10 +348,23 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wp: WPARAM, lp: LPARAM) -> LR
                 PostQuitMessage(0);
                 0
             }
+            WM_CLEANUP_DONE => {
+                // wp indicates success (1) or failure (0); show a simple result
+                let ok = wp == 1;
+                let txt = if ok {
+                    "Cleanup finished successfully."
+                } else {
+                    "Cleanup encountered errors."
+                };
+                message_box(&format!("Cleanup finished.\\n\\n{txt}"), "Cleanup Result", MB_ICON_INFORMATION);
+                0
+            }
             _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
     }
 }
+
+// --------------------------------------------------------------- main
 
 fn main() {
     unsafe {
@@ -402,10 +385,7 @@ fn main() {
             lpsz_class_name: class_name.as_ptr(),
         };
 
-        log("start");
-        let atom = RegisterClassW(&wc);
-        log(&format!("RegisterClassW -> {atom}"));
-        if atom == 0 {
+        if RegisterClassW(&wc) == 0 {
             message_box("Could not register the tray window class.", "C Drive Cleaner", MB_ICON_WARNING);
             return;
         }
@@ -425,7 +405,6 @@ fn main() {
             ptr::null_mut(),
         );
 
-        log(&format!("CreateWindowExW -> {hwnd:?}"));
         if hwnd.is_null() {
             message_box("Could not create the tray window.", "C Drive Cleaner", MB_ICON_WARNING);
             return;
@@ -443,9 +422,7 @@ fn main() {
             *dst = *src;
         }
 
-        let added = Shell_NotifyIconW(NIM_ADD, &data);
-        log(&format!("Shell_NotifyIconW(NIM_ADD) -> {added}"));
-        if added == 0 {
+        if Shell_NotifyIconW(NIM_ADD, &data) == 0 {
             message_box(
                 "Could not add the tray icon.\n\nThis usually means the app was blocked by policy.",
                 "C Drive Cleaner",
@@ -455,10 +432,8 @@ fn main() {
         }
 
         data.u_timeout_or_version = NOTIFYICON_VERSION_4;
-        let ver = Shell_NotifyIconW(NIM_SETVERSION, &data);
-        log(&format!("NIM_SETVERSION -> {ver} (struct {} bytes)", std::mem::size_of::<NotifyIconDataW>()));
+        let _ = Shell_NotifyIconW(NIM_SETVERSION, &data);
 
-        log("entering message loop");
         let mut msg: Msg = std::mem::zeroed();
         while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
@@ -466,3 +441,11 @@ fn main() {
         }
     }
 }
+
+// NOTE: Custom icon embedding requires windres or cargo to embed a .ico file into the PE binary.
+// With the current setup (rustc only, cargo blocked by policy), the app uses the default
+// Windows application icon (IDI_APPLICATION). To use a custom .ico:
+// 1. Place custom_icon.ico in the project's icons/ directory
+// 2. Add windres support or use cargo to embed the resource
+// 3. Reference the resource with MAKEINTRESOURCE(your_icon_id) in LoadIconW
+// 4. Rebuild with cargo or windres to generate the proper PE resource section

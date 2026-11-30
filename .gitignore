@@ -1,0 +1,17 @@
+# Compiled binaries
+cdrive_cleaner.exe
+cdrive_cleaner_tray.exe
+# User playbook - do not include in repo
+c-drive-cleanup-playbook.md
+# Generated icon (custom tray icon)
+icons/
+
+# Generated files
+tray.log
+
+# PowerShell script artifacts
+*.rs.bak
+
+# Dependencies (if you ever add cargo)
+/target
+/Cargo.lock
