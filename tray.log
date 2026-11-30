@@ -1,0 +1,6 @@
+start
+RegisterClassW -> 49868
+CreateWindowExW -> 0x1009a4
+Shell_NotifyIconW(NIM_ADD) -> 1
+NIM_SETVERSION -> 1 (struct 976 bytes)
+entering message loop
